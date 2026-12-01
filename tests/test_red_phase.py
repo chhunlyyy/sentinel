@@ -124,6 +124,88 @@ class RedVerification(RedBase):
                 self.assertEqual(self.state(), rstate)
                 self.assertEqual(out["exit"], code)
 
+    def test_a_test_runner_crash_without_a_report_is_run_again_once(self):
+        """Gradle died before writing its report (exit 1, no report, no compile/dependency/environment pattern): the engine
+        runs the tests once more and the Red is verified from the second run; the evidence output says so."""
+        crash = {"exit": 1, "stderr": "Execution failed for task ':test'. > java.io.EOFException"}
+        tid = self.red({"once": crash, "exit": 1, "report": NEW_FAIL + [LEGACY]})
+        self.eng.run_task(tid)
+        self.assertEqual(self.cstate("Remaining"), "RED_VERIFIED")
+        e = self.evidence("red")[-1]
+        self.assertEqual((e["classification"], e["verdict"]), ("assertion", "accepted"))
+        self.assertEqual([x["mode"] for x in self.tool_log()].count("targeted"), 2)
+
+    def test_a_report_with_only_other_tests_counts_as_a_runner_crash(self):
+        """Another Gradle run in the same build folder left a report of other tests: the run is repeated once."""
+        other = {"exit": 1, "report": [["OtherTest", "unrelated", "pass"]]}
+        tid = self.red({"once": other, "exit": 1, "report": NEW_FAIL + [LEGACY]})
+        self.eng.run_task(tid)
+        self.assertEqual(self.cstate("Remaining"), "RED_VERIFIED")
+        self.assertEqual([x["mode"] for x in self.tool_log()].count("targeted"), 2)
+
+    def test_the_engine_waits_while_another_test_run_uses_the_build_folder(self):
+        import threading
+        import time as _time
+        import cycles
+        tid = self.red({"exit": 1, "report": NEW_FAIL + [LEGACY]})
+        cfg = self.eng._run_config(self.eng._get_v2(SLUG))
+        repo = self.eng._repo_path(cfg, "backend")
+        marker = repo / "build" / "busy.bin"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("x")
+        threading.Timer(1.5, marker.unlink).start()
+        orig = cycles.scopes.test_tools
+        try:
+            cycles.scopes.test_tools = lambda c, r: {**orig(c, r), "busy_paths": ["build/busy.bin"]}
+            began = _time.time()
+            self.eng.run_task(tid)
+        finally:
+            cycles.scopes.test_tools = orig
+        self.assertGreaterEqual(_time.time() - began, 1.4)
+        self.assertEqual(self.cstate("Remaining"), "RED_VERIFIED")
+
+    def test_bookkeeping_does_not_verify_a_task_its_own_process_is_verifying(self):
+        """The task's process verifies it as it finishes while the service's bookkeeping sees a COMPLETED task with no
+        evidence yet. Both ran the tests at once in one build folder and Gradle crashed (EOFException, MEF-HR 2026-11-24):
+        only the first verifies, the other finds the task locked and leaves it alone."""
+        tid = self.red({"exit": 1, "report": NEW_FAIL + [LEGACY]})
+        real = self.eng._run_tests
+        seen = []
+
+        def tests_running(cfg, repo, command, tools, tests=(), info=None):
+            if tests and not seen:
+                seen.append(self.eng.resume_verification(SLUG))  # bookkeeping ticks while the tests run
+            return real(cfg, repo, command, tools, tests, info)
+        self.eng._run_tests = tests_running
+        try:
+            self.eng.run_task(tid)
+        finally:
+            self.eng._run_tests = real
+        self.assertEqual(seen, [[]])
+        self.assertEqual(self.cstate("Remaining"), "RED_VERIFIED")
+        self.assertEqual([x["mode"] for x in self.tool_log()].count("targeted"), 1)
+        self.assertEqual([e["verdict"] for e in self.evidence("red")], ["accepted"])
+
+    def test_a_compile_error_is_not_run_again(self):
+        tid = self.red({"exit": 1, "stdout": "error: cannot find symbol"})
+        self.eng.run_task(tid)
+        self.assertEqual([x["mode"] for x in self.tool_log()].count("targeted"), 1)
+
+    def test_a_resumed_run_verifies_an_unclassified_red_again(self):
+        """The test runner crashed while writing its report (no report, exit 1): the run parks; once a human resumes it,
+        the completed Red task is verified again instead of leaving the cycle in RED_RUNNING."""
+        import machines
+        tid = self.red({"exit": 1, "stderr": "Execution failed for task ':test'. > java.io.EOFException"})
+        self.eng.run_task(tid)
+        self.assertEqual((self.state(), self.cstate("Remaining")), ("NEEDS_HUMAN", "RED_RUNNING"))
+        self.assertEqual(self.evidence("red")[-1]["verdict"], "needs_human")
+        self.tool_modes(full=BASE_FULL, targeted={"exit": 1, "report": NEW_FAIL + [LEGACY]})
+        self.eng.request_state(SLUG, "EXECUTING", machines.HUMAN, reason="resume")
+        self.eng.resume_verification(SLUG)
+        self.assertEqual(self.cstate("Remaining"), "RED_VERIFIED")
+        self.assertEqual([e["verdict"] for e in self.evidence("red")], ["needs_human", "accepted"])
+        self.assertEqual(self.eng.resume_verification(SLUG), [])  # accepted evidence: nothing is verified twice
+
     def test_AC_TDD_03f_the_retry_brief_carries_the_classified_output(self):
         tid = self.red({"exit": 1, "stdout": "RemainingBalanceTest.java:12: error: cannot find symbol"})
         self.eng.run_task(tid)
