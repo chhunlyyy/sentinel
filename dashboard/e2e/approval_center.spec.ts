@@ -154,7 +154,7 @@ test.describe('one-click approvals and decisions', () => {
     expect((post!.body as Record<string, unknown>).confirmation).toBeUndefined();
   });
 
-  test('AC-SPA-05f requesting changes requires text and sends decision changes with comment', async ({ page, api }) => {
+  test('AC-SPA-05f AC-SPA-05g requesting changes requires text and sends decision changes with comment', async ({ page, api }) => {
     await open(page, SPEC_URL);
     await page.getByRole('button', { name: 'Request changes' }).click();
     const textarea = page.getByLabel('What needs to change');

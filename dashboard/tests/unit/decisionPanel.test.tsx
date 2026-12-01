@@ -6,7 +6,7 @@ import { DecisionPanel } from '../../src/components/DecisionPanel.tsx';
 const H2 = '3f9a0c12' + 'ab'.repeat(28);
 
 describe('DecisionPanel', () => {
-  test('one-click approve sends decision approve with no confirmation', async () => {
+  test('AC-SEC-03z one-click approve sends decision approve with no confirmation', async () => {
     const user = userEvent.setup();
     const onDecide = vi.fn();
     render(<DecisionPanel kind="approval" version={2} sha256={H2} onDecide={onDecide} />);
