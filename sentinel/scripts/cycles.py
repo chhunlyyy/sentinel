@@ -12,6 +12,7 @@ result files never do (VER-02). A phase works the same way for Red, Green and Re
 
 Source: plan/v1.1/phaseD/README.md, docs/contracts/state-transitions.md section 4.
 """
+import fcntl
 import hashlib
 import json
 import os
@@ -49,6 +50,8 @@ OPEN_CYCLE = ("PLANNED", "RED_RUNNING", "RED_VERIFIED", "GREEN_RUNNING", "GREEN_
 BASELINE_OK = ("pass", "assertion")
 TEST_TIMEOUT = 1800
 INVALIDATED = "approval invalidated"
+SENT_BACK = "sent back to Red by a human: "
+ALREADY = "already_implemented"  # red_method of a cycle whose tests passed at Red and a human confirmed the behavior exists
 LINE_CAP = 500
 
 
@@ -62,6 +65,9 @@ def json_list(value):
     except ValueError:
         return []
     return out if isinstance(out, list) else []
+
+
+BUSY_WAIT = 600   # seconds the engine waits for another test run in the same build folder
 
 
 class CycleOps:
@@ -288,9 +294,34 @@ class CycleOps:
             run = self._get_v2(slug)
             for c in todo:
                 cyc = self._cycle(c["id"])
-                made.append(self._phase_task(run, cyc, "red", brief=self.cycle_finding_brief(run, cyc))["id"])
+                made.append(self._phase_task(run, cyc, "red", brief=self._red_brief(run, cyc))["id"])
         self._finish_up(slug, run)
         return made
+
+    def _red_brief(self, run, cycle):
+        """Review findings routed to the behavior, and the human's note when the cycle it replaces was sent back to Red."""
+        parts = [self.cycle_finding_brief(run, cycle)]
+        prev = self._cycle(cycle["retry_of"]) if cycle["retry_of"] else None
+        if prev and (prev["reason"] or "").startswith(SENT_BACK):
+            tests = ", ".join(t["path"] for t in json_list(prev["approved_tests"])) or "none recorded"
+            parts.append("A human sent this behavior back to Red. Change the tests as asked:\n"
+                         + prev["reason"][len(SENT_BACK):] + "\n"
+                         + f"The tests of the previous Red are still in place ({tests}); edit them rather than starting over.\n")
+        text = "\n".join(p for p in parts if p)
+        return text or None
+
+    def _send_back_to_red_in_tx(self, run, task, comment):
+        if run["state"] != "NEEDS_HUMAN":
+            raise SentinelError("E_TRANSITION", f"only a parked (NEEDS_HUMAN) run sends a cycle back to Red, run is {run['state']}",
+                                {"state": run["state"]})
+        if task["role"] not in TDD_ROLES or not task["cycle_id"]:
+            raise SentinelError("E_PRECONDITION", f"task {task['id']} is not a cycle task", {"task": task["id"]})
+        if self._cycle(task["cycle_id"])["state"] not in OPEN_CYCLE:
+            raise SentinelError("E_PRECONDITION", "the cycle is no longer open", {"cycle": task["cycle_id"]})
+        for t in self.reg.rows("tasks", run_id=run["id"], cycle_id=task["cycle_id"]):
+            if t["state"] in OPEN_STATES or t["state"] == "BLOCKED":
+                self._cancel_in_tx(run, t, machines.HUMAN, "cycle sent back to Red", cascade=False)
+        self._move_cycle(run, self._cycle(task["cycle_id"]), "REJECTED", reason=SENT_BACK + comment)
 
     def _cycle_task_started(self, run, task):
         """Inside start_task's transaction: the cycle enters its running state when its phase task starts."""
@@ -307,6 +338,40 @@ class CycleOps:
         rendered by testsel (selectors per test id); the JUnit report goes to a fresh engine-owned directory when the
         profile says `{report_dir}` (an agent cannot pre-write it), else a repo-relative report is cleared first and only a
         file written during the run counts. ValueError: a test name that a selector cannot carry."""
+        self._wait_until_idle(cfg, repo_id, tools)
+        ran = self._run_tests_once(cfg, repo_id, command, tools, tests, info)
+        if self._runner_crashed(ran, tools, tests):
+            # the test runner died before writing a report of these tests (e.g. Gradle `java.io.EOFException`, or another
+            # Gradle run in the same build folder): wait until that run is done, then run the tests once more
+            first = ran
+            self._wait_until_idle(cfg, repo_id, tools)
+            ran = self._run_tests_once(cfg, repo_id, command, tools, tests, info)
+            ran["output"] = (f"[sentinel] the first test run ended with exit code {first['exit_code']} and wrote no report, "
+                             f"so it was run again\n" + ran["output"])
+            ran["started_at"] = first["started_at"]
+        return ran
+
+    def _wait_until_idle(self, cfg, repo_id, tools):
+        """Wait (up to BUSY_WAIT seconds) while a `busy_paths` file of the profile exists: another test run, often one an
+        agent started in the background, still uses the build folder, and running now would collide with it."""
+        paths = [self._repo_path(cfg, repo_id) / p for p in tools.get("busy_paths") or []]
+        deadline = time.time() + BUSY_WAIT
+        while any(p.exists() for p in paths) and time.time() < deadline:
+            time.sleep(2)
+
+    @staticmethod
+    def _runner_crashed(ran, tools, tests=()):
+        """A failed run that reported none of the requested tests (no report, or only other tests' files) and shows no
+        compile, dependency or environment error."""
+        if ran["exit_code"] == 0:
+            return False
+        report = ran["report"] or []
+        if report and (not tests or any(case[0] in set(tests) for case in report)):
+            return False
+        patterns = tools.get("failure_patterns") or {}
+        return not any(classifier.matches(k, ran["output"], patterns) for k in classifier.PATTERN_ORDER)
+
+    def _run_tests_once(self, cfg, repo_id, command, tools, tests=(), info=None):
         path = self._repo_path(cfg, repo_id)
         tmp = self.state_dir / "tmp"
         tmp.mkdir(parents=True, exist_ok=True)
@@ -426,15 +491,56 @@ class CycleOps:
         verify = getattr(self, f"_verify_{phase}", None)
         if verify is None or cycle["state"] != STATES[phase][1] or run["state"] != "EXECUTING":
             return None
-        if cycle["red_method"] == Q.QA:
-            return self._verify_qa_locked(task_id, verify)
-        if self.reg.rows("evidence", task_id=task_id):
-            return None
-        return verify(run, task, cycle)
+        try:
+            return self._verify_locked(task_id, verify)
+        except SentinelError as err:
+            if err.code != "E_LOCKED":
+                raise
+            return None  # another thread or process is verifying this task now; it records the outcome
+
+    def _verify_locked(self, task_id, verify):
+        """One verification of a phase task at a time, across threads and processes: the task's own process verifies it
+        when it finishes while the service's bookkeeping verifies a COMPLETED task that has no evidence yet, and two test
+        runs in one build folder crash each other (Gradle: EOFException, no report). A second caller is refused (E_LOCKED).
+        A needs_human row does not count as done: a human resume verifies the same task again. The lock file is removed
+        when done."""
+        tmp = self.state_dir / "tmp"
+        tmp.mkdir(parents=True, exist_ok=True)
+        path = tmp / f"verify-{task_id}.lock"
+        while True:
+            fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                raise SentinelError("E_LOCKED", f"task {task_id} is being verified by another process", {"task": task_id})
+            try:
+                if os.fstat(fd).st_ino == os.stat(path).st_ino:
+                    break
+            except OSError:
+                pass
+            os.close(fd)  # the file was removed by the previous holder between open and lock: take the new one
+        try:
+            task = self._task_row(task_id)
+            run = self.reg.get_run_by_id(task["run_id"])
+            cycle = self._cycle(task["cycle_id"])
+            phase = PHASE[task["role"]]
+            if cycle["state"] != STATES[phase][1] or run["state"] != "EXECUTING" or task["state"] != "COMPLETED":
+                return None
+            if [e for e in self.reg.rows("evidence", task_id=task_id) if e["verdict"] != "needs_human"]:
+                return None
+            return verify(run, task, cycle)
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            os.close(fd)
 
     def resume_verification(self, slug):
-        """A COMPLETED phase task whose cycle is still running and that has no evidence row (the process died between
-        task and verification) is verified now."""
+        """A COMPLETED phase task whose cycle is still running is verified now when it has no evidence row (the process died
+        between task and verification) or only `needs_human` evidence (the run could not be classified, e.g. the test
+        runner crashed while writing its report, and a human resumed it)."""
         run = self._get_v2(slug)
         if run["state"] != "EXECUTING":
             return []
@@ -634,7 +740,8 @@ class CycleOps:
     def _evidence_gaps(self, cycle):
         """Items an accepted cycle still lacks (README point 16), and the ones whose stored output no longer matches."""
         gaps, tampered = [], []
-        for phase, klass in (("red", "assertion"), ("green", "pass"), ("refactor", "pass")):
+        phases = (("red", "pass"),) if cycle["red_method"] == ALREADY else (("red", "assertion"), ("green", "pass"), ("refactor", "pass"))
+        for phase, klass in phases:
             e = self._accepted_evidence(cycle, phase)
             if e is None:
                 gaps.append(f"{phase} evidence")
@@ -691,7 +798,7 @@ class CycleOps:
             return "E_INTEGRITY", msg, {"changed": tampered}
         moved = self._move_cycle(run, cycle, "CYCLE_ACCEPTED", accepted_at=_now())
         self.reg.remove_trace_links(run["id"], from_kind="cycle", from_id=moved["id"], to_kind="evidence")
-        for phase in ("red", "green", "refactor"):
+        for phase in ("red",) if moved["red_method"] == ALREADY else ("red", "green", "refactor"):
             self.reg.add_trace_link(run["id"], "cycle", moved["id"], "evidence", self._accepted_evidence(moved, phase)["id"])
         return None
 
@@ -791,23 +898,11 @@ class CycleOps:
         cfg = self._run_config(run)
         repo = cycle["repo_id"]
         tools = scopes.test_tools(cfg, repo)
-        keys = self._scenario_keys(cycle)
         files = self._changed_test_files(run, task, cycle)
         if not files:
             self._flag(run, task, text="no test file changed")
             return self._finish_red(run, task, cycle, None, "rejected", "no test file changed", None, [], files)
-        refs, base, info = [], self._repo_path(cfg, repo), {}
-        for rel, _ in files:
-            try:
-                text = (base / rel).read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            refs += binding.references(text, tools["scenario_ref"], rel)
-            info.update(binding.test_info(text, tools["scenario_ref"], rel))
-        live = self.live_cycles(run)
-        other = {k for c in live if c["id"] != cycle["id"] for k in self._scenario_keys(c)}
-        shared = {k for c in live if c["id"] != cycle["id"] and json_list(c["approved_tests"]) for k in self._scenario_keys(c)}
-        problem, pairs = binding.bind(refs, set(keys), other, shared)
+        problem, pairs, info = self._red_binding(run, cycle, files, tools)
         if problem:
             return self._finish_red(run, task, cycle, None, "rejected", problem, None, [], files)
         tests = list(dict.fromkeys(t for _, t in pairs))
@@ -826,6 +921,87 @@ class CycleOps:
             line = classifier.output_line(cl["classification"], ran["output"], tools["failure_patterns"])
             reason = f"{cl['classification'].replace('_', ' ')}: {line}" if line else reason
         return self._finish_red(run, task, cycle, ran, verdict, reason, cl, pairs, files, tools, info)
+
+    def _red_binding(self, run, cycle, files, tools):
+        """(problem, pairs, info) of the scenario references in Red's changed test files: pairs (scenario key, test)."""
+        cfg = self._run_config(run)
+        keys = self._scenario_keys(cycle)
+        refs, base, info = [], self._repo_path(cfg, cycle["repo_id"]), {}
+        for rel, _ in files:
+            try:
+                text = (base / rel).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            refs += binding.references(text, tools["scenario_ref"], rel)
+            info.update(binding.test_info(text, tools["scenario_ref"], rel))
+        live = self.live_cycles(run)
+        other = {k for c in live if c["id"] != cycle["id"] for k in self._scenario_keys(c)}
+        shared = {k for c in live if c["id"] != cycle["id"] and json_list(c["approved_tests"]) for k in self._scenario_keys(c)}
+        problem, pairs = binding.bind(refs, set(keys), other, shared)
+        return problem, pairs, info
+
+    def confirm_already_implemented(self, run, task, cycle, comment):
+        """A human confirms that the behavior of a cycle whose Red tests pass before Green already exists (earlier cycles
+        built it). Not in a transaction: the engine binds Red's tests, runs them and every accepted test, and only when all
+        ran and passed accepts the cycle with red_method already_implemented and that one run as its evidence (classification
+        pass, the comment as reason). Green and Refactor are skipped; their state moves carry the reason. Refusals are
+        E_PRECONDITION and change nothing."""
+        refuse = lambda msg, **d: SentinelError("E_PRECONDITION", msg, {"cycle": cycle["id"], **d})  # noqa: E731
+        if task["role"] != "tdd_red" or task["cycle_id"] != cycle["id"] or cycle["red_method"] == Q.QA:
+            raise refuse(f"task {task['id']} is not the Red task of a test-file cycle")
+        if cycle["state"] != "RED_RUNNING" or cycle["red_task"] != task["id"]:
+            raise refuse(f"cycle {cycle['behavior']} is {cycle['state']}; only a cycle whose latest Red is waiting can be confirmed")
+        cfg = self._run_config(run)
+        repo = cycle["repo_id"]
+        tools = scopes.test_tools(cfg, repo)
+        files = self._changed_test_files(run, task, cycle)
+        if not files:
+            raise refuse("the Red task changed no test file")
+        problem, pairs, info = self._red_binding(run, cycle, files, tools)
+        if problem:
+            raise refuse(problem)
+        tests = list(dict.fromkeys(t for _, t in pairs))
+        related = [t for t in self.accepted_tests(run, cycle) if t not in tests]
+        base_row = self.baseline(run, repo)
+        ran = self._run_tests(cfg, repo, tools["targeted_test"], tools, tests + related, self.test_info(run, cycle, info))
+        cl = classifier.classify(ran["exit_code"], ran["output"], ran["report"], tools["failure_patterns"], new_tests=tests,
+                                 baseline_failing=json_list(base_row["failing"]) if base_row else [], related_tests=related,
+                                 summary_patterns=tools.get("summary_patterns"))
+        verdict, why = classifier.verify_green(cl, tests)
+        if verdict != "accepted" or cl["classification"] != "pass":
+            raise refuse(f"not every test passes, so the behavior is not implemented yet: {why or cl['classification']}")
+        reason = "already implemented, confirmed by a human: " + comment
+        with self.reg.transaction():
+            run = self.reg.get_run_by_id(run["id"])
+            cycle = self._cycle(cycle["id"])
+            if cycle["state"] != "RED_RUNNING" or cycle["red_task"] != task["id"]:
+                raise refuse("the cycle moved while its tests ran")
+            for t in self.reg.rows("tasks", run_id=run["id"], cycle_id=cycle["id"]):
+                if t["state"] in OPEN_STATES or t["state"] == "BLOCKED":
+                    self._cancel_in_tx(run, t, machines.HUMAN, reason, cascade=False)
+            self.reg.update_row("cycles", cycle["id"], red_method=ALREADY)
+            cycle = self._cycle(cycle["id"])
+            self._store_evidence(run, "red", repo, task=task, cycle=cycle, ran=ran, cl=cl, verdict="accepted", reason=reason,
+                                 failing=[], counts=(len(tests), 0, 0))
+            approved = [{"path": f"{repo}/{rel}", "sha256": sha} for rel, sha in files]
+            for key in self._scenario_keys(cycle):
+                self.reg.remove_trace_links(run["id"], from_kind="scenario", from_id=key, to_kind="test")
+            self.reg.remove_trace_links(run["id"], from_kind="cycle", from_id=cycle["id"], to_kind="test_file")
+            for key, test in pairs:
+                self.reg.add_trace_link(run["id"], "scenario", key, "test", test)
+            for item in approved:
+                self.reg.add_trace_link(run["id"], "cycle", cycle["id"], "test_file", item["path"])
+            cycle = self._move_cycle(run, cycle, "RED_VERIFIED", reason=reason, classification="pass",
+                                     approved_tests=json.dumps(approved), tests=json.dumps(tests),
+                                     test_info=json.dumps({t: info[t] for t in tests if t in info}))
+            for to in ("GREEN_RUNNING", "GREEN_VERIFIED", "REFACTOR_RUNNING", "REFACTOR_VERIFIED"):
+                cycle = self._move_cycle(run, cycle, to, reason=reason)
+            refused = self._try_accept(run, cycle)
+            if refused:
+                raise SentinelError(*refused)
+            self._queue_ready(run)
+        self._finish_up(run["slug"], run)
+        return self._cycle(cycle["id"])
 
     def _finish_red(self, run, task, cycle, ran, verdict, reason, cl, pairs, files, tools=None, info=None):
         tests = list(dict.fromkeys(t for _, t in pairs))
@@ -974,12 +1150,15 @@ class CycleOps:
         self._finish_up(run0["slug"], run0)
         return self._task_row(retry)
 
-    def _retry_cycle_task_in_tx(self, run, task, actor):
+    def _retry_cycle_task_in_tx(self, run, task, actor, answer=None):
+        """`answer`: what the human wrote when resuming a run parked by a BLOCKED task (the agent asked a question). The
+        blocked task is closed and the new attempt gets the question and the answer in its brief."""
         refuse = lambda msg, **d: SentinelError("E_PRECONDITION", msg, {"task": task["id"], **d})  # noqa: E731
         if task["role"] not in TDD_ROLES or not task["cycle_id"]:
             raise refuse(f"task {task['id']} is not a cycle task")
-        if task["state"] not in ("FAILED", "CANCELLED"):
-            raise refuse(f"task {task['id']} is {task['state']}; only a failed or cancelled cycle task is retried")
+        asked = task["state"] == "BLOCKED"
+        if task["state"] not in ("FAILED", "CANCELLED", "BLOCKED"):
+            raise refuse(f"task {task['id']} is {task['state']}; only a failed, cancelled or blocked cycle task is retried")
         if run["state"] in machines.RUN_FINAL:
             raise refuse(f"run is {run['state']}")
         phase = PHASE[task["role"]]
@@ -991,27 +1170,32 @@ class CycleOps:
             raise refuse(f"task {task['id']} is not the latest {phase} task of the cycle")
         cap = task["max_retries"] if _int(task["max_retries"]) else retry_cap(self._run_config(run), task["role"])
         attempt = task["attempt"] or 1
-        if attempt > cap:
+        if attempt > cap and not asked:  # a question answered is not a failed attempt
             raise refuse(f"the {phase} retry cap ({cap}) is used", cap=cap)
         left = self._unreverted(run, task)
         if left:
             raise refuse("revert these paths of the earlier scope violation first: " + ", ".join(left), paths=left)
-        v = {"code": task["error_code"] or "E_CANCELLED", "message": task["reason"] or "cancelled", "details": {}}
-        retry = self._make_retry(run, task, v, attempt)
+        if asked:
+            self._cancel_in_tx(run, task, actor, "answered by a human" + (f": {answer}" if answer else ""), cascade=False)
+            v = {"code": "BLOCKED", "message": task["reason"] or "the agent asked a question", "details": {}}
+        else:
+            v = {"code": task["error_code"] or "E_CANCELLED", "message": task["reason"] or "cancelled", "details": {}}
+        retry = self._make_retry(run, task, v, attempt, answer=answer if asked else None)
         self._after_retry_created(run, task, retry)
         self.reg.add_audit(actor, "engine", "cycle_task_retried", f"{run['slug']}/{task['id']}", reason=f"retry {retry['id']}")
         return retry["id"]
 
-    def _retry_stalled_cycles(self, run):
+    def _retry_stalled_cycles(self, run, answer=None):
         """Inside a transaction, on R20: a cycle still in its running state whose newest phase task failed (a scope violation
-        parks the run and leaves it so) gets a retry task. A refusal parks the run again with the reason."""
+        parks the run and leaves it so) or asked a question (BLOCKED) gets a retry task; `answer` is the human's resume
+        comment, passed to a blocked task's retry. A refusal parks the run again with the reason."""
         for c in self.live_cycles(run):
             for phase, (_, running) in STATES.items():
                 tid = c[f"{phase}_task"]
                 task = self.reg.get_row("tasks", tid) if tid else None
-                if c["state"] == running and task and task["state"] == "FAILED":
+                if c["state"] == running and task and task["state"] in ("FAILED", "BLOCKED"):
                     try:
-                        self._retry_cycle_task_in_tx(run, task, machines.ENGINE)
+                        self._retry_cycle_task_in_tx(run, task, machines.ENGINE, answer=answer)
                     except SentinelError as err:
                         self._park_run(self.reg.get_run_by_id(run["id"]), f"cycle {c['behavior']}: {err.message}")
                         return

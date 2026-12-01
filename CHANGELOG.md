@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.3.0
+
+### Added
+
+- Engine and TDD controls: confirm a parked TDD cycle whose behavior already exists, send a parked TDD cycle back to Red with a note, and resume a run whose TDD task asked a question.
+- Dashboard: one-click approve on gates; requesting changes sends your feedback text directly to the agent's next brief and restarts the scenario writer when scenarios need changes.
+- End-to-end QA: allow the end-to-end QA task to write its checks where its stage specifies, and verify each phase task once at a time.
+
+### Fixed
+
+- Engine robustness: survive a test runner that crashes before writing its report, avoid collisions with an agent's background test run, and handle findings more tolerantly.
+- Task monitor: time out on running time rather than wall-clock time so paused or queued time does not count against task timeouts.
+- Factory floor: readable build lanes when scenario names are long.
+
 ## 2.2.0
 
 ### Added

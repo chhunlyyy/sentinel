@@ -73,6 +73,87 @@ class Flow(PDX):
         self.assertEqual(len([c for c in self.cycles() if "Carry" in c["behavior"]]), 1)
 
 
+    def test_a_green_task_that_asks_a_question_gets_a_new_attempt_with_the_answer_on_resume(self):
+        """MEF-HR 2026-11-24: Green reported `blocked` with a question, the run parked, a human fixed it and resumed, and
+        nothing ever ran again (BLOCKED has no way out). Now R20 closes the blocked task and queues a new attempt whose
+        brief carries the question and the human's answer; answering does not use up a retry."""
+        self.to_red_verified(tdd={"green_retries": 1})
+        self.agent_exec("tdd_green", "write_result('blocked', questions=['Old test X uses the removed method: drop it?'])")
+        asked = self.tid("tdd_green")
+        self.eng.run_task(asked)
+        self.assertEqual((self.task(asked)["state"], self.state()), ("BLOCKED", "NEEDS_HUMAN"))
+        self.eng.request_state(SLUG, "EXECUTING", "human", reason="Removed test X myself; keep going.")
+        self.assertEqual(self.state(), "EXECUTING")
+        self.assertEqual(self.task(asked)["state"], "CANCELLED")
+        greens = self.tdd_tasks("tdd_green", "Remaining")
+        self.assertEqual([t["state"] for t in greens], ["CANCELLED", "QUEUED"])
+        self.assertEqual(self.cycle("Remaining")["green_task"], greens[-1]["id"])
+        brief = (self.eng.task_dir(SLUG, greens[-1]["id"]) / "brief.md").read_text()
+        self.assertIn("stopped to ask: Old test X uses the removed method: drop it?", brief)
+        self.assertIn("A human answered:\nRemoved test X myself; keep going.", brief)
+
+
+    def test_a_human_sends_a_cycle_back_to_red_with_what_its_tests_must_change(self):
+        """MEF-HR 2026-11-24: Green asked about tests that looked wrong; the owner decided the tests must change, which Green
+        may not do. back_to_red rejects the cycle with the comment, resumes the run, and the replanned cycle's Red brief
+        carries the comment and the paths of the previous tests."""
+        self.to_red_verified()
+        self.agent_exec("tdd_green", "write_result('blocked', questions=['Test Y expects 503 but cannot reach it'])")
+        asked = self.tid("tdd_green")
+        self.eng.run_task(asked)
+        old = self.cycle("Remaining")
+        with self.assertRaises(SentinelError):
+            self.eng.back_to_red(SLUG, asked, "  ", user="owner")
+        self.eng.back_to_red(SLUG, asked, "Test Y: assert the rollback only, no 503.", user="owner")
+        self.assertEqual(self.state(), "EXECUTING")
+        self.assertEqual(self.task(asked)["state"], "CANCELLED")
+        rows = [c for c in self.cycles() if "Remaining" in c["behavior"]]
+        self.assertEqual([(c["state"], c["retry_of"]) for c in rows], [("REJECTED", None), ("PLANNED", old["id"])])
+        self.eng.ensure_cycle_tasks(SLUG)
+        red = self.tdd_tasks("tdd_red", "Remaining")[-1]
+        brief = (self.eng.task_dir(SLUG, red["id"]) / "brief.md").read_text()
+        self.assertIn("Change the tests as asked:\nTest Y: assert the rollback only, no 503.", brief)
+        self.assertIn(json.loads(old["approved_tests"])[0]["path"], brief)
+
+
+    BLOCKED_RED = ("keys = re.findall(r\"^- `(features/[^`]+)`$\", prompt, re.M)\n"
+                   "body = ''.join('  @Scenario(\"%s\")\\n  void %s() {}\\n' % (k, camel(k.split(' :: ')[1])) for k in keys)\n"
+                   "write(test_path, 'class ' + klass + ' {\\n' + body + '}\\n')\n"
+                   "write_result('blocked', questions=['these tests already pass: the behavior exists'])\n")
+
+    def parked_red(self):
+        self.boot_x()
+        self.prepare()
+        self.agent_exec("tdd_red", self.BLOCKED_RED)
+        red = self.tid("tdd_red")
+        self.eng.run_task(red)
+        self.assertEqual((self.task(red)["state"], self.state(), self.cstate("Remaining")), ("BLOCKED", "NEEDS_HUMAN", "RED_RUNNING"))
+        return red
+
+    def test_a_human_confirms_an_already_implemented_behavior(self):
+        """MEF-HR 2026-11-24: earlier cycles built the behavior, so Red's tests passed and Red could never be accepted. The
+        human confirms; the engine runs the tests itself and accepts the cycle with method already_implemented."""
+        red = self.parked_red()
+        self.targeted(all_pass())
+        self.eng.already_implemented(SLUG, red, "built by the earlier cycles", user="owner")
+        cyc = self.cycle("Remaining")
+        self.assertEqual((cyc["state"], cyc["red_method"]), ("CYCLE_ACCEPTED", "already_implemented"))
+        self.assertEqual(self.state(), "EXECUTING")
+        self.assertEqual(self.task(red)["state"], "CANCELLED")
+        e = self.evidence("red")[-1]
+        self.assertEqual((e["verdict"], e["classification"], e["method"]), ("accepted", "pass", "already_implemented"))
+        self.assertIn("confirmed by a human: built by the earlier cycles", e["reason"])
+        self.assertEqual(self.tdd_tasks("tdd_green", "Remaining"), [])
+
+    def test_already_implemented_is_refused_when_a_test_fails(self):
+        red = self.parked_red()
+        self.targeted(report("Remaining", "failure"))
+        with self.assertRaises(SentinelError) as cm:
+            self.eng.already_implemented(SLUG, red, "I think it exists", user="owner")
+        self.assertEqual(cm.exception.code, "E_PRECONDITION")
+        self.assertEqual((self.state(), self.cstate("Remaining")), ("NEEDS_HUMAN", "RED_RUNNING"))
+
+
 class R13(PDX):
     def setup_cycles(self, states, tier=3):
         self.boot_x(repos=TWO_REPOS, tier=tier)

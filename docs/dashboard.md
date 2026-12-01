@@ -25,7 +25,7 @@ The server listens on the loopback address only and accepts only requests for it
 
 ## Docker
 
-The image `ghcr.io/chhunlyyy/sentinel` (tags `2.2.0` and `latest`) serves only the dashboard. The CLI your AI tool runs stays on the host (`uv tool install sentinel-pipeline`); the image has no AI tool CLI, no Node and no secret. One command, run in the workspace folder:
+The image `ghcr.io/chhunlyyy/sentinel` (tags `2.3.0` and `latest`) serves only the dashboard. The CLI your AI tool runs stays on the host (`uv tool install sentinel-pipeline`); the image has no AI tool CLI, no Node and no secret. One command, run in the workspace folder:
 
 ```bash
 docker run --rm -it --init -p 127.0.0.1:8765:8765 -v "$PWD":/work -v sentinel-config:/home/sentinel/.config/sentinel ghcr.io/chhunlyyy/sentinel
@@ -57,7 +57,7 @@ It prints `http://localhost:8765/auth?t=<token>`; open that URL in your browser.
 | Overview | Landing screen at `/overview` when no projects exist yet: setup readiness, runs that need human attention, recent activity across projects. |
 | Projects | Registered workspaces: repositories, configuration (effective values, version history, YAML diff preview), runs, audit entries. Includes the 5-step "Create project" wizard (`/projects/new`) with automatic stack detection, command discovery, and shared repo access tests. |
 | Tasks | Runs across every project with status filters. "Create task" (`/tasks/new`) creates a version 2 run and sends it directly to the factory floor. Creating a task approves nothing. |
-| My Approvals | Specifications and Gherkin scenario reviews waiting for you, with document text, diff to earlier versions, and the typed hash confirmation input. Approve, request changes or reject here, as with `sentinel approve`. |
+| My Approvals | Specifications and Gherkin scenario reviews waiting for you, with document text and diff to earlier versions. One-click approve in the dashboard, request changes sends your text to the agent, or reject. The version hash is still checked so a changed document is never approved by accident; the CLI still asks for the typed hash (`sentinel approve`). |
 | Runs | One run: state, driver, pause status, step-in notes, workflow graph, task execution logs, diffs, TDD cycles with evidence, verification, and the trace from requirement to code. Cancel, resume and retry are engine transitions; `resolve` is CLI only (`sentinel resolve`). |
 | Knowledge | Team knowledge base: tracked branch cursors, record counts (active, dropped), and background harvest job status. Actions: trigger ingest, trigger snapshot, backfill with change and agent cost estimate confirmation modal, browse change records with filters and search, and view the CI workflow template. |
 | Settings | Tabbed administration: Factory service management, Providers and agents (orchestrator, role routing per agent), Project settings (schema-generated config editor with validation and preview), Health checks (same checks as `sentinel doctor`), Sentinel installation, and Runtime connection. |
