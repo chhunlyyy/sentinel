@@ -1,12 +1,11 @@
-#!/usr/bin/env python3
-import argparse
+"""Find and remove secrets and personal data in text that goes to the shared repo."""
 import re
-import sys
 from pathlib import Path
 
 MAX_BYTES = 20 * 1024 * 1024
 SKIP_DIRS = {"node_modules", ".git", ".next", "build", "dist", "__pycache__"}
-EMAIL_ALLOWED = re.compile(r"@(example\.(com|org|net)|localhost|users\.noreply\.github\.com)$", re.I)
+# Allowed: example addresses, and image names such as icon@2x.png
+EMAIL_ALLOWED = re.compile(r"@(example\.(com|org|net)|localhost|users\.noreply\.github\.com|[1-9](\.\d)?x[a-z0-9.-]*\.(png|jpe?g|webp|gif|svg|pdf))$", re.I)
 
 SECRET_PATTERNS = [
     ("jwt", r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
@@ -138,32 +137,6 @@ class Scrubber:
         return sorted(set(found))
 
 
-def clean_text(scrubber, text, config=None, base=None):
-    """The one scrub helper for text that leaves the registry or the run folders (task logs, audit exports): the
-    redact_env values of `config` and the dashboard token (adapters.redact_text), then the scrubber's patterns."""
-    import adapters
-    return scrubber.scrub_text(adapters.redact_text(config or {}, text, base))
-
-
-KEY_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
-KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
-
-
-def clean_lines(scrubber, lines, config=None, base=None):
-    """clean_text for a sequence of lines (without their newlines). A private key spans lines, so what lies between its
-    BEGIN and END lines is dropped (a sequence that starts inside a key cannot know that)."""
-    in_key = False
-    for line in lines:
-        if in_key:
-            if KEY_END.search(line):
-                in_key = False
-            yield "[REDACTED:private key]"
-            continue
-        if KEY_BEGIN.search(line) and not KEY_END.search(line):
-            in_key = True
-        yield clean_text(scrubber, line, config, base)
-
-
 def iter_files(paths):
     for raw in paths:
         path = Path(raw)
@@ -187,19 +160,6 @@ def read_text(path):
     return data.decode("utf-8", errors="ignore")
 
 
-def scrub_paths(paths, scrubber):
-    changed = []
-    for path in iter_files(paths):
-        text = read_text(path)
-        if text is None:
-            continue
-        cleaned = scrubber.scrub_text(text)
-        if cleaned != text:
-            path.write_text(cleaned)
-            changed.append(path)
-    return changed
-
-
 def check_paths(paths, scrubber):
     problems = {}
     for path in iter_files(paths):
@@ -210,23 +170,3 @@ def check_paths(paths, scrubber):
         if found:
             problems[str(path)] = found
     return problems
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("paths", nargs="+")
-    parser.add_argument("--workspace", default=".")
-    parser.add_argument("--check", action="store_true")
-    args = parser.parse_args()
-    scrubber = Scrubber(args.workspace, env_values(args.workspace))
-    if args.check:
-        problems = check_paths(args.paths, scrubber)
-        for path, found in problems.items():
-            print(f"{path}: {', '.join(found)}")
-        sys.exit(1 if problems else 0)
-    changed = scrub_paths(args.paths, scrubber)
-    print(f"scrubbed {len(changed)} file(s)")
-
-
-if __name__ == "__main__":
-    main()

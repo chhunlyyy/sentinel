@@ -9,7 +9,7 @@
 # - Secrets required:
 #     SENTINEL_SHARED_REPO_URL: git URL of the team's shared repository
 #     SENTINEL_SHARED_TOKEN: access token with read/write permissions to the shared repository
-# - Set REPO_ID, REPO_PROFILE and the branch list below to match this repo's entry in the
+# - Set REPO_ID and the branch list below to match this repo's entry in the
 #   workspace's sentinel.config.yaml (the project repo does not contain that file, so this
 #   workflow writes a minimal one-repo config for the run).
 
@@ -27,9 +27,7 @@ concurrency:
 
 env:
   REPO_ID: backend          # this repo's id in sentinel.config.yaml
-  REPO_PROFILE: generic     # its stack profile
   TRACKED_BRANCHES: "[develop, main]"   # same as knowledge.branches; first = summary branch
-  SENTINEL_KB_NO_SPAWN: "1"  # no background worker on CI; publishing happens in this job
 
 jobs:
   ingest:
@@ -61,13 +59,12 @@ jobs:
           SHARED_URL: ${{ secrets.SENTINEL_SHARED_REPO_URL }}
         run: |
           cat > sentinel.config.yaml <<CONFIG
-          version: 1
+          version: 2
           shape: single
           repos:
             - id: ${REPO_ID}
               path: ./repo
               role: app
-              profile: ${REPO_PROFILE}
               knowledge:
                 branches: ${TRACKED_BRANCHES}
           state:
@@ -77,4 +74,4 @@ jobs:
           CONFIG
 
       - name: Ingest knowledge and publish
-        run: sentinel kb ingest --repo "$REPO_ID" --no-summarize --publish
+        run: sentinel kb refresh --repo "$REPO_ID" --no-summarize

@@ -1,5 +1,31 @@
 # Changelog
 
+## 3.0.0 (unreleased)
+
+Sentinel is again only skills around the team's shared knowledge.
+
+### Added
+
+- `/sentinel-init`: connects the shared repo, scans the workspace for backend, frontend, mobile and other projects, finds the test tools of each one, and asks about what it cannot tell. Teammates get the same repo ids and answers from `repos.json` in the shared repo.
+- `/sentinel-auto`: the same steps without questions. Its records are marked `auto`, not `verified`.
+- `sentinel context`: search records, specs, regression tests, module summaries and guidelines together.
+- Conflicts in Sentinel's own index files are merged without help.
+
+### Changed
+
+- `/sentinel` reads the shared knowledge, then asks you to approve or change the spec, the Gherkin scenarios and the failing tests before it writes code. It asks whether the work is done, then saves and shares. There are no tiers.
+- The verified record of a task lists uncommitted files too, and leaves out files that were already changed before the task.
+- Summaries are always written by headless Claude, without write access or shell commands. Set the model with `knowledge.model`.
+- `sentinel finish` commits only the files of its own task in the shared repo.
+
+### Removed
+
+- The dashboard, API server, background service, engine, run database, approval gates, TDD cycles, model routing, orchestrator, notifications, analytics, Docker image, and the stage skills.
+
+### Fixed
+
+- Image names such as `icon@2x.png` no longer count as email addresses, which blocked publishing for mobile repos.
+
 ## 2.3.0
 
 ### Added

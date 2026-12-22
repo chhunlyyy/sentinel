@@ -1,14 +1,13 @@
-"""Knowledge base: deterministic ingest of change records from tracked branches.
+"""Knowledge base: change records from tracked branches, and repository and module summaries.
 
-Phase A — layout, cursor, keys, records, ingest walk, rebase/dropped handling, scrub.
-The ``summarize_change`` hook returns None; Phase B fills it.
+Ingest is deterministic. Summaries are written by headless Claude and are skipped when Claude is unavailable.
 """
 import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
-import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
@@ -25,15 +24,14 @@ DEFAULTS = {
     "max_changes_per_ingest": 200,
     "summarize": True,
     "max_summaries": 300,
+    "model": "sonnet",
 }
 
-# Agent calls made by this process; capped by knowledge.max_summaries (reset per worker job).
+# Claude calls made by this process, capped by knowledge.max_summaries, and its failures in a row: a Claude that is
+# signed out or offline must not be tried for every change.
 _summary_calls = 0
-
-
-def reset_summary_budget():
-    global _summary_calls
-    _summary_calls = 0
+_summary_failures = 0
+MAX_FAILURES = 3
 
 
 # ---------------------------------------------------------------------------
@@ -315,77 +313,39 @@ def commit_info(repo_path, sha):
 
 
 # ---------------------------------------------------------------------------
-# Summarizer helper and hooks (Phase B)
+# Summaries
 # ---------------------------------------------------------------------------
 
-def _run_summarizer(config, workspace, prompt, cwd):
-    """Run an agent summarizer using the routed runner.
+def _run_summarizer(config, prompt, read_dir=None):
+    """Return headless Claude's answer to *prompt*, or None when summaries are off, capped, or the call fails.
 
-    Uses routing role knowledge -> coder -> default (claude).
-    Timeout 300s.
-    Returns generated summary text or None on failure/timeout/disabled.
-    Never raises.
+    Claude runs without customizations and cannot write or run commands. It can read *read_dir* when given.
     """
+    global _summary_calls, _summary_failures
     kc = kb_config(config or {})
-    if not kc.get("summarize", True):
+    if not kc["summarize"] or os.environ.get("SENTINEL_KB_NO_AGENT") == "1":
         return None
-    if os.environ.get("SENTINEL_KB_NO_AGENT") == "1":
+    if _summary_calls >= kc["max_summaries"] or _summary_failures >= MAX_FAILURES:
         return None
-    global _summary_calls
-    if _summary_calls >= kc["max_summaries"]:
-        return None
-
-    if cwd is None:
-        with tempfile.TemporaryDirectory() as tmp:
-            return _run_summarizer(config, workspace, prompt, tmp)
-
-    try:
+    command = ["claude", "-p", "--safe-mode", "--no-session-persistence", "--model", str(kc["model"])]
+    if read_dir:
+        command += ["--tools", "Read,Glob,Grep", "--disallowedTools", "Read(//**/.env*)", "--add-dir", str(read_dir)]
+    else:
+        command += ["--tools", ""]
+    _summary_calls += 1
+    with tempfile.TemporaryDirectory() as cwd:
         try:
-            import run_stage
-            import adapters
-        except ImportError:
-            import sys
-            sys.path.insert(0, str(Path(__file__).resolve().parent))
-            import run_stage
-            import adapters
-
-        find_route = run_stage.find_route
-        parse_output = run_stage.parse_output
-
-        # Route fallback: knowledge -> coder -> default ("claude")
-        route = find_route(config or {}, "knowledge") or find_route(config or {}, "coder")
-        if not route:
-            routing = (config or {}).get("routing") or {}
-            route = routing.get("knowledge") or routing.get("coder")
-        runner_id = (route or {}).get("runner") or "claude"
-        model = (route or {}).get("model")
-
-        adapter = adapters.get_adapter("cli", config or {}, runner_id=runner_id)
-        tdir = Path(cwd) / "task"
-        tdir.mkdir(parents=True, exist_ok=True)
-        job = adapters.Job(
-            task_id=f"kb-summarize-{int(time.time() * 1000)}",
-            task_dir=str(tdir),
-            workdir=str(cwd),
-            prompt=prompt,
-            model=model,
-        )
-
-        _summary_calls += 1
-        handle = adapter.submit(job)
-        if not adapter.wait(handle, timeout=300):
-            adapter.cancel(handle)
-            adapter.result(handle, timed_out=True)
+            result = subprocess.run(command, input=prompt, capture_output=True, text=True, timeout=300, cwd=cwd)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            _summary_failures += 1
+            print(f"summary skipped: {type(e).__name__}", file=sys.stderr)
             return None
-
-        code, stdout, stderr = adapter.result(handle)
-        if code != 0:
-            return None
-        text, _, _ = parse_output(adapter.runner, stdout)
-        res = text.strip() if text else None
-        return res if res else None
-    except Exception:
+    if result.returncode != 0:
+        _summary_failures += 1
+        print(f"summary skipped: claude exited with {result.returncode}", file=sys.stderr)
         return None
+    _summary_failures = 0
+    return result.stdout.strip() or None
 
 
 def summarize_change(repo_path, sha, files, message, diffstat_text, config=None, workspace=None, scrubber=None):
@@ -428,8 +388,7 @@ def summarize_change(repo_path, sha, files, message, diffstat_text, config=None,
     if scrubber is not None:
         prompt = scrubber.scrub_text(prompt)
 
-    with tempfile.TemporaryDirectory() as tmp_cwd:
-        return _run_summarizer(config, workspace, prompt, tmp_cwd)
+    return _run_summarizer(config, prompt)
 
 
 def summarize_module(repo_path, module_path, files, config=None, workspace=None, scrubber=None, tip=None):
@@ -460,8 +419,7 @@ def summarize_module(repo_path, module_path, files, config=None, workspace=None,
     if scrubber is not None:
         prompt = scrubber.scrub_text(prompt)
 
-    with tempfile.TemporaryDirectory() as tmp_cwd:
-        return _run_summarizer(config, workspace, prompt, tmp_cwd)
+    return _run_summarizer(config, prompt, read_dir=repo_path)
 
 
 # ---------------------------------------------------------------------------
@@ -773,7 +731,7 @@ def ingest_branch(shared_dir, repo_id, repo_path, branch, config, scrubber=None,
     index = read_index(shared_dir)
     sha_to_keys = {}
     for k, entry in index.items():
-        if entry.get("repo") == repo_id:
+        if repo_id in (entry.get("repos") or [entry.get("repo")]):
             for s in (entry.get("shas") or []):
                 sha_to_keys.setdefault(s, []).append(k)
 
@@ -784,39 +742,41 @@ def ingest_branch(shared_dir, repo_id, repo_path, branch, config, scrubber=None,
         info = commit_info(repo_path, sha)
 
         is_promotion = False
+        # A commit is covered by a record that already lists it (a finished task), a merge by one that lists what it brings in.
+        brought_in = [sha]
         if is_merge_commit(repo_path, sha):
             rev_res = _git(repo_path, "rev-list", f"{sha}^1..{sha}^2", check=False)
-            brought_in = [s for s in rev_res.stdout.strip().split("\n") if s.strip()] if rev_res.returncode == 0 else []
-            matched_keys = set()
-            for s in brought_in:
-                if s in sha_to_keys:
-                    for k in sha_to_keys[s]:
-                        matched_keys.add(k)
-            if matched_keys:
-                is_promotion = True
-                commit_date = info.get("date") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                for k in sorted(matched_keys):
-                    entry = index.get(k)
-                    if not entry or not entry.get("path"):
-                        continue
-                    full = Path(shared_dir) / entry["path"]
-                    if not full.exists():
-                        continue
-                    meta, body = read_record(full)
-                    reached = meta.get("reached", [])
-                    if not any(r.get("branch") == branch for r in reached):
-                        reached.append({"branch": branch, "sha": sha, "at": commit_date})
-                        meta["reached"] = reached
-                        if meta.get("status") == "dropped":
-                            meta["status"] = "active"
-                        write_record(full, meta, body, scrubber=scrubber)
-                        entry["reached"] = meta["reached"]
-                        entry["status"] = meta.get("status", "active")
-                        shas_list = list(dict.fromkeys(r["sha"] for r in meta["reached"] if r.get("sha")))
-                        entry["shas"] = shas_list
-                        if k not in sha_to_keys.setdefault(sha, []):
-                            sha_to_keys[sha].append(k)
-                write_index(shared_dir, index)
+            brought_in = rev_res.stdout.split() if rev_res.returncode == 0 else []
+        matched_keys = set()
+        for s in brought_in:
+            if s in sha_to_keys:
+                for k in sha_to_keys[s]:
+                    matched_keys.add(k)
+        if matched_keys:
+            is_promotion = True
+            commit_date = info.get("date") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            for k in sorted(matched_keys):
+                entry = index.get(k)
+                if not entry or not entry.get("path"):
+                    continue
+                full = Path(shared_dir) / entry["path"]
+                if not full.exists():
+                    continue
+                meta, body = read_record(full)
+                reached = meta.get("reached", [])
+                if not any(r.get("branch") == branch and r.get("repo", repo_id) == repo_id for r in reached):
+                    reached.append({"branch": branch, "sha": sha, "at": commit_date, **({"repo": repo_id} if entry.get("repos") else {})})
+                    meta["reached"] = reached
+                    if meta.get("status") == "dropped":
+                        meta["status"] = "active"
+                    write_record(full, meta, body, scrubber=scrubber)
+                    entry["reached"] = meta["reached"]
+                    entry["status"] = meta.get("status", "active")
+                    shas_list = list(dict.fromkeys([*(entry.get("shas") or []), sha]))
+                    entry["shas"] = shas_list
+                    if k not in sha_to_keys.setdefault(sha, []):
+                        sha_to_keys[sha].append(k)
+            write_index(shared_dir, index)
 
         if not is_promotion:
             key = change_key(repo_path, sha, message)
@@ -940,7 +900,7 @@ def status(shared_dir, config):
 
 
 # ---------------------------------------------------------------------------
-# Module discovery and snapshot summaries (Phase B)
+# Module discovery and snapshot summaries
 # ---------------------------------------------------------------------------
 
 COMMON_SOURCE_ROOTS = {"src", "app", "lib", "packages"}
@@ -1238,94 +1198,3 @@ def parse_invariants(shared_dir):
     if not items and text.strip():
         items.append({"id": "INV-1", "rule": text.strip()[:200], "text": text.strip()[:200], "path": "invariants.md"})
     return items
-
-
-def search_related_knowledge(shared_dir, q="", limit=5):
-    """Find related change records and invariants for query `q` (up to `limit` each)."""
-    shared_dir = Path(shared_dir)
-    ensure_layout(shared_dir)
-    index = read_index(shared_dir)
-    q_str = (q or "").strip().lower()
-    words = [w for w in re.split(r"\W+", q_str) if len(w) > 1]
-
-    candidates = []
-    for key, entry in index.items():
-        if not isinstance(entry, dict) or entry.get("status") == "dropped":
-            continue
-        rec_file = shared_dir / entry.get("path", "")
-        meta = {}
-        body = ""
-        if rec_file.is_file():
-            try:
-                meta, body = read_record(rec_file)
-            except Exception:
-                meta, body = dict(entry), ""
-        else:
-            meta = dict(entry)
-
-        title = meta.get("title") or entry.get("title", "")
-        summary = meta.get("summary") or entry.get("summary", "")
-        repo = entry.get("repo", "")
-        modules = " ".join(meta.get("modules") or entry.get("modules") or [])
-        files = " ".join(entry.get("files") or [])
-        haystack = f"{key} {title} {summary} {repo} {modules} {files} {body}".lower()
-
-        reached = entry.get("reached") or []
-        ats = [r.get("at", "") for r in reached if isinstance(r, dict) and r.get("at")]
-        latest_at = max(ats) if ats else ""
-        date_str = meta.get("date") or entry.get("date") or latest_at
-
-        score = 0
-        if not q_str:
-            score = 1
-        else:
-            if q_str in (title.lower() + " " + key.lower()):
-                score += 20
-            elif q_str in haystack:
-                score += 10
-            for w in words:
-                if w in (title.lower() + " " + key.lower()):
-                    score += 5
-                elif w in haystack:
-                    score += 2
-
-        if score > 0:
-            candidates.append((score, latest_at or date_str, {
-                "date": date_str,
-                "key": key,
-                "path": entry.get("path", ""),
-                "repo": repo,
-                "summary": summary,
-                "title": title,
-            }))
-
-    if q_str:
-        candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
-    else:
-        candidates.sort(key=lambda c: c[1], reverse=True)
-
-    matched_records = [c[2] for c in candidates[:limit]]
-
-    # Invariants
-    all_invs = parse_invariants(shared_dir)
-    if q_str:
-        inv_scored = []
-        for inv in all_invs:
-            inv_text = (inv.get("rule", "") + " " + inv.get("text", "") + " " + inv.get("id", "")).lower()
-            score = 0
-            if q_str in inv_text:
-                score += 10
-            for w in words:
-                if w in inv_text:
-                    score += 3
-            if score > 0:
-                inv_scored.append((score, inv))
-        inv_scored.sort(key=lambda x: x[0], reverse=True)
-        matched_invariants = [x[1] for x in inv_scored[:limit]]
-        if not matched_invariants and all_invs:
-            matched_invariants = all_invs[:limit]
-    else:
-        matched_invariants = all_invs[:limit]
-
-    return {"invariants": matched_invariants, "records": matched_records}
-

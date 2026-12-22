@@ -1,22 +1,19 @@
-"""Tests for sentinel/scripts/knowledge.py — Phase A.
+"""Tests for sentinel/scripts/knowledge.py.
 
 Uses temporary git repos; follows the existing test patterns (tempfile, unittest, sys.path insert).
 """
-import json
 import os
 import subprocess
 import sys
 import tempfile
-import textwrap
-import time
 import unittest
 from pathlib import Path
-
-import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sentinel" / "scripts"))
 
 import knowledge  # noqa: E402
+
+os.environ["SENTINEL_KB_NO_AGENT"] = "1"  # no test may call the real Claude; TestSummaries uses a fake one
 
 
 # ---------------------------------------------------------------------------
@@ -166,9 +163,9 @@ class TestPromotionMerge(unittest.TestCase):
         _git(self.repo, "checkout", "-b", "develop")
         # Make a PR-like merge on develop
         _git(self.repo, "checkout", "-b", "feature/x")
-        sha_feat = commit_file(self.repo, "src/app.py", "print('hi')", "feat: add app (#5)")
+        commit_file(self.repo, "src/app.py", "print('hi')", "feat: add app (#5)")
         _git(self.repo, "checkout", "develop")
-        merge_sha_dev = merge_branch(self.repo, "feature/x", "develop", "Merge pull request #5 from feature/x")
+        merge_branch(self.repo, "feature/x", "develop", "Merge pull request #5 from feature/x")
 
         # Ingest develop
         config = {"repos": [{"id": "backend", "path": str(self.repo), "knowledge": {"branches": ["develop", "main"]}}]}
@@ -177,7 +174,7 @@ class TestPromotionMerge(unittest.TestCase):
 
         # Now merge develop into main
         _git(self.repo, "checkout", "main")
-        merge_sha_main = merge_branch(self.repo, "develop", "main", "Merge pull request #5 from develop")
+        merge_branch(self.repo, "develop", "main", "Merge pull request #5 from develop")
 
         # Ingest main
         knowledge.ingest_branch(str(self.shared), "backend", str(self.repo), "main", config,
@@ -192,7 +189,7 @@ class TestPromotionMerge(unittest.TestCase):
 
     def test_features_merged_to_develop_then_promoted_to_main(self):
         # Initial commit on main
-        init_sha = commit_file(self.repo, "readme.md", "# project", "init")
+        commit_file(self.repo, "readme.md", "# project", "init")
         config = {"repos": [{"id": "backend", "path": str(self.repo), "knowledge": {"branches": ["develop", "main"]}}]}
         # Ingest main initially so cursor is at init
         knowledge.ingest_branch(str(self.shared), "backend", str(self.repo), "main", config,
@@ -205,13 +202,13 @@ class TestPromotionMerge(unittest.TestCase):
         _git(self.repo, "checkout", "-b", "feature/1")
         commit_file(self.repo, "f1.py", "print(1)", "feat 1")
         _git(self.repo, "checkout", "develop")
-        m_dev1 = merge_branch(self.repo, "feature/1", "develop", "Merge branch 'feature/1'")
+        merge_branch(self.repo, "feature/1", "develop", "Merge branch 'feature/1'")
 
         # Feature 2 merged to develop via merge commit
         _git(self.repo, "checkout", "-b", "feature/2")
         commit_file(self.repo, "f2.py", "print(2)", "feat 2")
         _git(self.repo, "checkout", "develop")
-        m_dev2 = merge_branch(self.repo, "feature/2", "develop", "Merge branch 'feature/2'")
+        merge_branch(self.repo, "feature/2", "develop", "Merge branch 'feature/2'")
 
         # Ingest develop
         knowledge.ingest_branch(str(self.shared), "backend", str(self.repo), "develop", config,
@@ -398,7 +395,7 @@ class TestCursorResume(unittest.TestCase):
 
     def test_cursor_resumes_from_last_position(self):
         commit_file(self.repo, "readme.md", "# project", "init")
-        sha1 = commit_file(self.repo, "a.py", "a", "first change")
+        commit_file(self.repo, "a.py", "a", "first change")
         sha2 = commit_file(self.repo, "b.py", "b", "second change")
 
         config = {"repos": [{"id": "api", "path": str(self.repo)}]}
@@ -483,7 +480,7 @@ class TestNoEmails(unittest.TestCase):
     def test_no_emails_in_records(self):
         commit_file(self.repo, "readme.md", "# project", "init",
                     author_name="Alice Smith", author_email="alice@company.com")
-        sha = commit_file(self.repo, "a.py", "a", "add feature (#1)",
+        commit_file(self.repo, "a.py", "a", "add feature (#1)",
                           author_name="Bob Jones", author_email="bob@company.com")
 
         config = {"repos": [{"id": "api", "path": str(self.repo)}]}
@@ -505,63 +502,6 @@ class TestNoEmails(unittest.TestCase):
         self.assertEqual(knowledge.clean_author("Alice <alice@x.com>"), "Alice")
         self.assertEqual(knowledge.clean_author("Bob"), "Bob")
         self.assertEqual(knowledge.clean_author("Charlie Brown <cb@test.org>"), "Charlie Brown")
-
-
-# ---------------------------------------------------------------------------
-# Config schema accepts new keys and rejects bad ones
-# ---------------------------------------------------------------------------
-
-class TestConfigSchema(unittest.TestCase):
-    def setUp(self):
-        schema_path = Path(__file__).resolve().parents[1] / "sentinel" / "core" / "schema" / "config.schema.json"
-        self.schema = json.loads(schema_path.read_text())
-        try:
-            import jsonschema
-            self.validate = jsonschema.validate
-            self.ValidationError = jsonschema.ValidationError
-        except ImportError:
-            self.skipTest("jsonschema not installed")
-
-    def _base_config(self):
-        return {
-            "version": 1,
-            "shape": "single",
-            "repos": [{"id": "api", "path": "./api", "role": "backend", "profile": "java-spring"}],
-        }
-
-    def test_accepts_knowledge_on_repo(self):
-        cfg = self._base_config()
-        cfg["repos"][0]["knowledge"] = {"branches": ["develop", "main"]}
-        self.validate(cfg, self.schema)
-
-    def test_accepts_top_level_knowledge(self):
-        cfg = self._base_config()
-        cfg["knowledge"] = {"enabled": True, "backfill_months": 6, "max_changes_per_ingest": 100}
-        self.validate(cfg, self.schema)
-
-    def test_rejects_empty_branch_name(self):
-        cfg = self._base_config()
-        cfg["repos"][0]["knowledge"] = {"branches": [""]}
-        with self.assertRaises(self.ValidationError):
-            self.validate(cfg, self.schema)
-
-    def test_rejects_duplicate_branches(self):
-        cfg = self._base_config()
-        cfg["repos"][0]["knowledge"] = {"branches": ["main", "main"]}
-        with self.assertRaises(self.ValidationError):
-            self.validate(cfg, self.schema)
-
-    def test_rejects_unknown_knowledge_key(self):
-        cfg = self._base_config()
-        cfg["knowledge"] = {"enabled": True, "bogus_key": 42}
-        with self.assertRaises(self.ValidationError):
-            self.validate(cfg, self.schema)
-
-    def test_rejects_unknown_repo_knowledge_key(self):
-        cfg = self._base_config()
-        cfg["repos"][0]["knowledge"] = {"branches": ["main"], "bogus": True}
-        with self.assertRaises(self.ValidationError):
-            self.validate(cfg, self.schema)
 
 
 # ---------------------------------------------------------------------------
@@ -640,13 +580,13 @@ class TestStatus(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Phase B: Snapshot summaries, staleness, summarizer runner & routing
+# Snapshot summaries, staleness, and headless Claude
 # ---------------------------------------------------------------------------
 
 from unittest import mock
 
 
-class TestPhaseB(unittest.TestCase):
+class TestSummaries(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -752,117 +692,7 @@ class TestPhaseB(unittest.TestCase):
         self.assertIn("packages/ui", modules)
         self.assertIn("docs", modules)
 
-    def test_summarizer_failure_timeout_yields_deterministic_only_output(self):
-        commit_file(self.repo, "mod_a/a.py", "x = 1\n", "init a")
-        cfg = self._cfg(summarize=True)
-
-        with mock.patch("adapters.get_adapter", side_effect=RuntimeError("runner error")):
-            with mock.patch.dict(os.environ, {"SENTINEL_KB_NO_AGENT": ""}):
-                res = knowledge.snapshot_repo(
-                    str(self.shared), str(self.ws),
-                    {"id": "backend", "path": "backend"},
-                    cfg,
-                )
-                self.assertIsNotNone(res)
-                mod_file = self.shared / "knowledge" / "repos" / "backend" / "modules" / "mod_a.md"
-                self.assertTrue(mod_file.exists())
-                meta, body = knowledge.read_record(mod_file)
-                self.assertIn("## Overview", body)
-                self.assertIn("- **Files**: 1", body)
-                self.assertNotIn("## Summary", body)
-
-        # Also test timeout path
-        mock_adapter = mock.MagicMock()
-        mock_handle = mock.MagicMock()
-        mock_adapter.submit.return_value = mock_handle
-        mock_adapter.wait.return_value = False  # timed out
-        mock_adapter.result.return_value = (124, "", "timeout")
-
-        with mock.patch("adapters.get_adapter", return_value=mock_adapter):
-            with mock.patch.dict(os.environ, {"SENTINEL_KB_NO_AGENT": ""}):
-                summary = knowledge.summarize_change(
-                    self.repo, "HEAD", ["mod_a/a.py"], "test", "1 file changed",
-                    config=cfg, workspace=str(self.ws),
-                )
-                self.assertIsNone(summary)
-                mock_adapter.cancel.assert_called_once_with(mock_handle)
-
-    def test_max_summaries_caps_agent_calls(self):
-        mock_adapter = mock.MagicMock()
-        mock_adapter.wait.return_value = True
-        mock_adapter.result.return_value = (1, "", "")
-        cfg = {"knowledge": {"max_summaries": 2}}
-        knowledge.reset_summary_budget()
-        self.addCleanup(knowledge.reset_summary_budget)
-        with mock.patch("adapters.get_adapter", return_value=mock_adapter), \
-                mock.patch.dict(os.environ, {"SENTINEL_KB_NO_AGENT": ""}):
-            for _ in range(4):
-                knowledge._run_summarizer(cfg, str(self.ws), "prompt", None)
-            self.assertEqual(mock_adapter.submit.call_count, 2)
-            knowledge.reset_summary_budget()
-            knowledge._run_summarizer(cfg, str(self.ws), "prompt", None)
-            self.assertEqual(mock_adapter.submit.call_count, 3)
-            knowledge.reset_summary_budget()
-            knowledge._run_summarizer({"knowledge": {"max_summaries": 0}}, str(self.ws), "prompt", None)
-            self.assertEqual(mock_adapter.submit.call_count, 3)
-
-    def test_summarizer_disabled_by_config_and_by_env_var(self):
-        sha = commit_file(self.repo, "mod_a/a.py", "x = 1\n", "init a")
-
-        with mock.patch("adapters.get_adapter") as mock_adapter:
-            # 1. Disabled by config
-            cfg = self._cfg(summarize=False)
-            res = knowledge.summarize_change(
-                self.repo, sha, ["mod_a/a.py"], "init a", "1 file changed",
-                config=cfg, workspace=str(self.ws),
-            )
-            self.assertIsNone(res)
-            mock_adapter.assert_not_called()
-
-            # 2. Disabled by env var SENTINEL_KB_NO_AGENT=1
-            cfg_enabled = self._cfg(summarize=True)
-            with mock.patch.dict(os.environ, {"SENTINEL_KB_NO_AGENT": "1"}):
-                res2 = knowledge.summarize_change(
-                    self.repo, sha, ["mod_a/a.py"], "init a", "1 file changed",
-                    config=cfg_enabled, workspace=str(self.ws),
-                )
-                self.assertIsNone(res2)
-                mock_adapter.assert_not_called()
-
-    def test_routing_fallback_knowledge_coder_default(self):
-        mock_adapter = mock.MagicMock()
-        mock_adapter.submit.return_value = mock.MagicMock()
-        mock_adapter.wait.return_value = True
-        mock_adapter.result.return_value = (0, "Agent summary text", "")
-        mock_adapter.runner = {"command": "fake"}
-
-        with mock.patch.dict(os.environ, {"SENTINEL_KB_NO_AGENT": ""}):
-            with tempfile.TemporaryDirectory() as tmp_cwd:
-                # 1. Role knowledge specified
-                with mock.patch("adapters.get_adapter", return_value=mock_adapter) as mock_get_adapter:
-                    cfg = {"routing": {"knowledge": {"runner": "gemini"}}, "runners": {"gemini": {"command": "gemini"}}}
-                    out = knowledge._run_summarizer(cfg, str(self.ws), "test prompt", tmp_cwd)
-                    self.assertEqual(out, "Agent summary text")
-                    mock_get_adapter.assert_called_once()
-                    self.assertEqual(mock_get_adapter.call_args[1].get("runner_id") or mock_get_adapter.call_args[0][2], "gemini")
-
-                # 2. Falls back to coder when knowledge not specified
-                with mock.patch("adapters.get_adapter", return_value=mock_adapter) as mock_get_adapter:
-                    cfg = {"routing": {"coder": {"runner": "codex"}}, "runners": {"codex": {"command": "codex"}}}
-                    out = knowledge._run_summarizer(cfg, str(self.ws), "test prompt", tmp_cwd)
-                    self.assertEqual(out, "Agent summary text")
-                    mock_get_adapter.assert_called_once()
-                    self.assertEqual(mock_get_adapter.call_args[1].get("runner_id") or mock_get_adapter.call_args[0][2], "codex")
-
-                # 3. Falls back to default ("claude") when neither routed
-                with mock.patch("adapters.get_adapter", return_value=mock_adapter) as mock_get_adapter:
-                    cfg = {}
-                    out = knowledge._run_summarizer(cfg, str(self.ws), "test prompt", tmp_cwd)
-                    self.assertEqual(out, "Agent summary text")
-                    mock_get_adapter.assert_called_once()
-                    self.assertEqual(mock_get_adapter.call_args[1].get("runner_id") or mock_get_adapter.call_args[0][2], "claude")
-
-    def test_kb_worker_refresh_summaries_signature(self):
+    def test_refresh_summaries_covers_every_repo(self):
         commit_file(self.repo, "mod_a/a.py", "x = 1\n", "init a")
         config = self._cfg()
         res = knowledge.refresh_summaries(str(self.shared), str(self.ws), config, scrubber=None)
@@ -870,61 +700,70 @@ class TestPhaseB(unittest.TestCase):
         self.assertTrue((self.shared / "knowledge" / "repos" / "backend" / "summary.md").exists())
         self.assertTrue((self.shared / "knowledge" / "repos" / "backend" / "modules" / "mod_a.md").exists())
 
-    def test_ingest_respects_no_summarize_and_writes_summary_when_present(self):
-        commit_file(self.repo, "readme.md", "# init\n", "init")
+    def _claude(self, script):
+        """Put a fake `claude` first on PATH; it logs its arguments."""
+        folder = self.ws / "bin"
+        folder.mkdir(exist_ok=True)
+        fake = folder / "claude"
+        fake.write_text(f'#!/bin/sh\necho "$@" >> "{self.ws}/calls"\ncat > /dev/null\n{script}\n')
+        fake.chmod(0o755)
+        env = {"PATH": f"{folder}{os.pathsep}{os.environ['PATH']}", "SENTINEL_KB_NO_AGENT": ""}
+        patch = mock.patch.dict(os.environ, env)
+        patch.start()
+        self.addCleanup(patch.stop)
+        for name in ("_summary_calls", "_summary_failures"):
+            setattr(knowledge, name, 0)
+            self.addCleanup(setattr, knowledge, name, 0)
+
+    def _calls(self):
+        log = self.ws / "calls"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def test_failing_claude_leaves_the_overview_and_stops_after_three_tries(self):
+        self._claude("exit 1")
+        for n in range(5):
+            commit_file(self.repo, f"mod_{n}/a.py", "x = 1\n", f"init {n}")
+        knowledge.snapshot_repo(str(self.shared), str(self.ws), {"id": "backend", "path": "backend"}, self._cfg())
+        _, body = knowledge.read_record(self.shared / "knowledge" / "repos" / "backend" / "modules" / "mod_4.md")
+        self.assertIn("## Overview", body)
+        self.assertNotIn("## Summary", body)
+        self.assertEqual(len(self._calls()), 3)
+
+    def test_max_summaries_caps_claude_calls(self):
+        self._claude("echo fine")
+        for _ in range(4):
+            knowledge._run_summarizer({"knowledge": {"max_summaries": 2}}, "prompt")
+        self.assertEqual(len(self._calls()), 2)
+
+    def test_summaries_off_by_config_or_environment(self):
+        self._claude("echo fine")
+        self.assertIsNone(knowledge._run_summarizer({"knowledge": {"summarize": False}}, "prompt"))
+        with mock.patch.dict(os.environ, {"SENTINEL_KB_NO_AGENT": "1"}):
+            self.assertIsNone(knowledge._run_summarizer({}, "prompt"))
+        self.assertEqual(self._calls(), [])
+
+    def test_claude_gets_no_tools_for_a_diff_and_read_only_tools_for_a_module(self):
+        self._claude("echo fine")
+        knowledge._run_summarizer({"knowledge": {"model": "haiku"}}, "prompt")
+        knowledge._run_summarizer({}, "prompt", read_dir=self.repo)
+        diff, module = self._calls()
+        self.assertIn("--model haiku --tools", diff)
+        self.assertNotIn("Read", diff)
+        self.assertIn("--tools Read,Glob,Grep", module)
+        for call in (diff, module):
+            self.assertNotRegex(call, r"Bash|--tools \S*(Edit|Write)|acceptEdits|dangerously")
+
+    def test_ingest_writes_the_summary_unless_told_not_to(self):
+        self._claude("echo Landed new app entry point")
         commit_file(self.repo, "src/app.py", "print(1)\n", "add app (#1)")
-        config = self._cfg(summarize=True)
-
-        mock_adapter = mock.MagicMock()
-        mock_adapter.submit.return_value = mock.MagicMock()
-        mock_adapter.wait.return_value = True
-        mock_adapter.result.return_value = (0, "Landed new app entry point", "")
-        mock_adapter.runner = {"command": "fake"}
-
-        # 1. Ingest with summarizer active
-        with mock.patch.dict(os.environ, {"SENTINEL_KB_NO_AGENT": ""}):
-            with mock.patch("adapters.get_adapter", return_value=mock_adapter):
-                knowledge.ingest(str(self.shared), str(self.ws), config, only_repo="backend")
-
-        idx = knowledge.read_index(str(self.shared))
-        self.assertIn("pr-1", idx)
-        rec_path = self.shared / idx["pr-1"]["path"]
-        meta, body = knowledge.read_record(rec_path)
-        self.assertIn("## Summary", body)
-        self.assertIn("Landed new app entry point", body)
-
-        # 2. Ingest with no_summarize=True
+        knowledge.ingest(str(self.shared), str(self.ws), self._cfg())
+        calls = len(self._calls())
         commit_file(self.repo, "src/app.py", "print(2)\n", "update app (#2)")
-        with mock.patch.dict(os.environ, {"SENTINEL_KB_NO_AGENT": ""}):
-            with mock.patch("adapters.get_adapter", return_value=mock_adapter) as mock_get:
-                knowledge.ingest(str(self.shared), str(self.ws), config, only_repo="backend", no_summarize=True)
-                mock_get.assert_not_called()
-
-        idx2 = knowledge.read_index(str(self.shared))
-        self.assertIn("pr-2", idx2)
-        rec_path2 = self.shared / idx2["pr-2"]["path"]
-        meta2, body2 = knowledge.read_record(rec_path2)
-        self.assertNotIn("## Summary", body2)
-
-    def test_cli_kb_snapshot(self):
-        commit_file(self.repo, "mod_a/a.py", "x = 1\n", "init a")
-        cfg_file = self.ws / "sentinel.config.yaml"
-        cfg_file.write_text(yaml.safe_dump(self._cfg()))
-
-        script = Path(__file__).resolve().parents[1] / "sentinel" / "scripts" / "sentinel.py"
-        r = subprocess.run([sys.executable, str(script), "--dir", str(self.ws), "kb", "snapshot"],
-                           capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, f"stdout: {r.stdout}\nstderr: {r.stderr}")
-        self.assertIn("snapshot completed for backend", r.stdout)
-
-        cli_shared = self.ws / ".sentinel" / "shared"
-        mod_file = cli_shared / "knowledge" / "repos" / "backend" / "modules" / "mod_a.md"
-        self.assertTrue(mod_file.exists())
-
-        # Test --force flag
-        r_force = subprocess.run([sys.executable, str(script), "--dir", str(self.ws), "kb", "snapshot", "--force"],
-                                 capture_output=True, text=True)
-        self.assertEqual(r_force.returncode, 0)
+        knowledge.ingest(str(self.shared), str(self.ws), self._cfg(), no_summarize=True)
+        index = knowledge.read_index(str(self.shared))
+        self.assertIn("Landed new app entry point", (self.shared / index["pr-1"]["path"]).read_text())
+        self.assertNotIn("## Summary", (self.shared / index["pr-2"]["path"]).read_text())
+        self.assertEqual(len(self._calls()), calls)
 
 
 if __name__ == "__main__":
